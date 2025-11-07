@@ -30,7 +30,7 @@ OBJECTS = $(C_SOURCES:%.c=$(BUILD_DIR)/%.o) $(ASM_SOURCES:%.s=$(BUILD_DIR)/%.o)
 
 # Compiler flags
 CFLAGS = -m32 -ffreestanding -fno-stack-protector -fno-builtin \
-         -nostdlib -nostdinc -fno-pie -fno-pic -O2 -Wall -Wextra \
+         -nostdlib -fno-pie -fno-pic -O2 -Wall -Wextra \
          -DBOOTLOADER_BUILD=1
 
 # Assembler flags  
@@ -69,92 +69,10 @@ $(BUILD_DIR)/%.o: %.c
 $(BUILD_DIR)/%.o: %.s
 	$(AS) $(ASFLAGS) $< -o $@
 
-# Create linker script
-$(LINKER_SCRIPT): 
-	@echo "Creating linker script..."
-	@cat > $@ << 'EOF'
-/* Zephyr Bootloader Linker Script */
-/* Load address: 0x9000 */
+# Linker script already exists as bootloader.ld
 
-ENTRY(_start)
-
-SECTIONS
-{
-    . = 0x9000;
-    
-    .boot : {
-        *(.boot.text)
-        *(.boot.data)
-    }
-    
-    .text : {
-        *(.text)
-        *(.text.*)
-    }
-    
-    .rodata : {
-        *(.rodata)
-        *(.rodata.*)
-    }
-    
-    .data : {
-        *(.data)
-        *(.data.*)
-    }
-    
-    .bss : {
-        *(.bss)
-        *(.bss.*)
-        *(COMMON)
-    }
-    
-    /* Boot signature at end */
-    .signature : {
-        *(.boot.signature)
-    }
-    
-    /* Discard unwanted sections */
-    /DISCARD/ : {
-        *(.comment)
-        *(.eh_frame)
-        *(.note.*)
-    }
-}
-EOF
-
-# Create QEMU test script
+# QEMU test script already exists as test_bootloader.sh
 test-script:
-	@echo "Creating QEMU test script..."
-	@cat > test_bootloader.sh << 'EOF'
-#!/bin/bash
-# Test Zephyr Bootloader in QEMU
-
-BOOTLOADER_BIN="bin/zephyr_bootloader.bin"
-
-if [ ! -f "$$BOOTLOADER_BIN" ]; then
-    echo "Error: Bootloader binary not found. Run 'make' first."
-    exit 1
-fi
-
-echo "Testing Zephyr Bootloader in QEMU..."
-echo "Bootloader will load at 0x9000 and attempt to start Zephyr OS simulation"
-echo "Press Ctrl+C to exit QEMU"
-
-# Create a disk image with our bootloader
-dd if=/dev/zero of=bootdisk.img bs=512 count=2880 2>/dev/null
-dd if="$$BOOTLOADER_BIN" of=bootdisk.img conv=notrunc 2>/dev/null
-
-# Run in QEMU
-qemu-system-i386 \
-    -fda bootdisk.img \
-    -boot a \
-    -m 256M \
-    -serial stdio \
-    -monitor none \
-    -display none \
-    -no-reboot \
-    -no-shutdown
-EOF
 	@chmod +x test_bootloader.sh
 
 # Test targets
@@ -194,7 +112,7 @@ disasm: $(BOOTLOADER_ELF)
 # Clean up
 clean:
 	rm -rf $(BUILD_DIR) $(BIN_DIR)
-	rm -f $(LINKER_SCRIPT) bootdisk.img test_bootloader.sh
+	rm -f  bootdisk.img test_bootloader.sh
 
 # Help
 help:
