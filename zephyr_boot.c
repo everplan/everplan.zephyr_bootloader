@@ -15,10 +15,40 @@
 #include <stdbool.h>
 
 /* Memory layout constants */
-#define BOOTLOADER_LOAD_ADDR    0x9000
+#define BOOTLOADER_LOAD_ADDR   0x9000
 #define GDT_BASE_ADDR          0x9400
 #define ZEPHYR_ENTRY_POINT     0x80000000  /* 2GB */
 #define ZEPHYR_MAGIC           0x5A455048   /* "ZEPH" */
+
+/* Multi-core support - APIC/SIPI constants */
+#define APIC_BASE_ADDR         0xFEE00000
+#define APIC_ICR_LOW           0x300        /* Interrupt Command Register Low */
+#define APIC_ICR_HIGH          0x310        /* Interrupt Command Register High */
+#define APIC_ID_REG            0x020        /* APIC ID Register */
+
+/* SIPI vector and timing constants (from ASA) */
+#define SIPI_VECTOR            0x09         /* AP startup vector (0x9000) */
+#define INIT_SIPI_DELAY_MS     10           /* 10ms delay after INIT */
+#define SIPI_SIPI_DELAY_US     200          /* 200μs delay between SIPIs */
+#define MAX_APS                16           /* Maximum Application Processors */
+
+/* IPI delivery modes (from ASA implementation) */
+#define DELIVERY_MODE_BITS_OFFSET    8
+#define LEVEL_ASSERT_MASK            0x00004000
+#define TRIGGER_MODE_LEVEL_MASK      0x00008000
+#define DESTINATION_SHORTHAND_BITS_OFFSET 18
+
+typedef enum {
+    FIXED = 0,
+    LOWEST_PRIORITY = 1,
+    SMI = 2,
+    RESERVED = 3,
+    NMI = 4,
+    INIT = 5,           /* INIT IPI mode */
+    RESERVED1 = 6,
+    STARTUP = 6,        /* SIPI mode */
+    RESERVED2 = 7
+} ipi_delivery_mode_t;
 
 /* GDT segment descriptors */
 #define GDT_NULL_DESC          0
@@ -56,10 +86,20 @@ struct zephyr_info {
     uint32_t reserved[5];
 } __attribute__((packed));
 
+/* Multi-core support structure */
+struct multicore_info {
+    uint8_t bsp_apic_id;        /* Bootstrap Processor APIC ID */
+    uint8_t ap_count;           /* Number of Application Processors */
+    uint8_t ap_apic_ids[MAX_APS]; /* AP APIC IDs */
+    bool ap_started[MAX_APS];   /* AP startup status */
+    uint32_t ap_entry_vector;   /* AP startup vector */
+} __attribute__((packed));
+
 /* Global variables (will be placed in .data section) */
 static struct gdt_descriptor gdt_table[GDT_ENTRIES];
 static struct gdt_pointer gdt_ptr;
 static struct zephyr_info zephyr_kernel_info;
+static struct multicore_info mcore_info;
 
 /* Function prototypes */
 void setup_gdt(void);
@@ -67,6 +107,21 @@ void enable_a20(void);
 void switch_to_protected_mode(void);
 void jump_to_zephyr(void);
 void simulate_zephyr_entry(void);
+
+/* Multi-core support functions */
+void detect_application_processors(void);
+void send_init_sipi_sipi(uint8_t ap_apic_id);
+void start_application_processors(void);
+uint32_t read_apic_register(uint16_t offset);
+void write_apic_register(uint16_t offset, uint32_t value);
+void delay_ms(uint32_t milliseconds);
+void delay_us(uint32_t microseconds);
+
+/* AP management functions (from ap_main.c) */
+extern void bsp_initialize_ap_control(uint8_t total_ap_count);
+extern bool bsp_wait_for_aps_ready(uint32_t timeout_ms);
+extern void bsp_signal_start_zephyr(uint32_t zephyr_entry_addr);
+extern void ap_initialize_local_apic(uint8_t ap_id);
 
 /* Assembly helper functions - implemented in inline assembly */
 static inline void load_gdt(struct gdt_pointer *gdt_ptr) {
@@ -112,10 +167,16 @@ void bootloader_main(void) {
     setup_gdt();
     enable_a20();
     
+    /* Initialize multi-core support */
+    detect_application_processors();
+    
     /* Simulate loading Zephyr kernel info */
     zephyr_kernel_info.magic = ZEPHYR_MAGIC;
     zephyr_kernel_info.entry_point = ZEPHYR_ENTRY_POINT;
     zephyr_kernel_info.kernel_size = 0x100000;  /* 1MB simulated kernel */
+    
+    /* Start Application Processors using INIT-SIPI-SIPI */
+    start_application_processors();
     
     /* Switch to protected mode and jump to Zephyr */
     switch_to_protected_mode();
@@ -245,6 +306,12 @@ void jump_to_zephyr(void) {
         while(1) __asm__ volatile("hlt");
     }
     
+    /* Signal APs to start Zephyr if any are running */
+    if (mcore_info.ap_count > 0) {
+        bsp_signal_start_zephyr(zephyr_kernel_info.entry_point);
+        delay_ms(10); /* Give APs time to receive signal */
+    }
+    
     /* For now, simulate Zephyr entry since we don't have actual kernel loaded */
     simulate_zephyr_entry();
     
@@ -320,6 +387,166 @@ void simulate_zephyr_entry(void) {
     }
     
     /* Simulation complete - halt */
+    while(1) {
+        __asm__ volatile("hlt");
+    }
+}
+
+/*******************************************************************************
+ * Multi-core Support Functions - INIT-SIPI-SIPI Implementation
+ ******************************************************************************/
+
+/*
+ * Read APIC register
+ */
+uint32_t read_apic_register(uint16_t offset) {
+    volatile uint32_t *apic_reg = (volatile uint32_t*)(APIC_BASE_ADDR + offset);
+    return *apic_reg;
+}
+
+/*
+ * Write APIC register  
+ */
+void write_apic_register(uint16_t offset, uint32_t value) {
+    volatile uint32_t *apic_reg = (volatile uint32_t*)(APIC_BASE_ADDR + offset);
+    *apic_reg = value;
+}
+
+/*
+ * Simple delay in milliseconds (rough timing)
+ */
+void delay_ms(uint32_t milliseconds) {
+    for (uint32_t i = 0; i < milliseconds; i++) {
+        delay_us(1000);
+    }
+}
+
+/*
+ * Simple delay in microseconds (rough timing)
+ */
+void delay_us(uint32_t microseconds) {
+    /* Rough delay using busy loop - assumes ~1GHz CPU */
+    for (uint32_t i = 0; i < microseconds * 1000; i++) {
+        __asm__ volatile("nop");
+    }
+}
+
+/*
+ * Detect Application Processors (simplified simulation)
+ */
+void detect_application_processors(void) {
+    /* Initialize multicore info structure */
+    mcore_info.bsp_apic_id = read_apic_register(APIC_ID_REG) >> 24;
+    mcore_info.ap_count = 0;
+    mcore_info.ap_entry_vector = SIPI_VECTOR;
+    
+    /* Simulate detection of APs (in real implementation, would scan ACPI/MP tables) */
+    /* For demonstration, assume 4-core system */
+    uint8_t simulated_apic_ids[] = {1, 2, 3}; /* BSP is typically ID 0 */
+    
+    for (int i = 0; i < 3 && mcore_info.ap_count < MAX_APS; i++) {
+        if (simulated_apic_ids[i] != mcore_info.bsp_apic_id) {
+            mcore_info.ap_apic_ids[mcore_info.ap_count] = simulated_apic_ids[i];
+            mcore_info.ap_started[mcore_info.ap_count] = false;
+            mcore_info.ap_count++;
+        }
+    }
+}
+
+/*
+ * Send INIT-SIPI-SIPI sequence to specific AP (based on ASA implementation)
+ */
+void send_init_sipi_sipi(uint8_t ap_apic_id) {
+    uint32_t icr_high = ((uint32_t)ap_apic_id) << 24;
+    uint32_t icr_low;
+    
+    /* Step 1: Send INIT IPI */
+    write_apic_register(APIC_ICR_HIGH, icr_high);
+    
+    icr_low = (INIT << DELIVERY_MODE_BITS_OFFSET);
+    icr_low |= LEVEL_ASSERT_MASK;
+    icr_low |= TRIGGER_MODE_LEVEL_MASK;
+    
+    write_apic_register(APIC_ICR_LOW, icr_low);
+    
+    /* Step 2: Wait 10ms after INIT */
+    delay_ms(INIT_SIPI_DELAY_MS);
+    
+    /* Step 3: Send first SIPI */
+    write_apic_register(APIC_ICR_HIGH, icr_high);
+    
+    icr_low = mcore_info.ap_entry_vector;  /* Startup vector */
+    icr_low |= (STARTUP << DELIVERY_MODE_BITS_OFFSET);
+    icr_low |= LEVEL_ASSERT_MASK;
+    
+    write_apic_register(APIC_ICR_LOW, icr_low);
+    
+    /* Step 4: Wait 200μs between SIPIs */
+    delay_us(SIPI_SIPI_DELAY_US);
+    
+    /* Step 5: Send second SIPI */
+    write_apic_register(APIC_ICR_HIGH, icr_high);
+    write_apic_register(APIC_ICR_LOW, icr_low);
+}
+
+/*
+ * Start all Application Processors using INIT-SIPI-SIPI
+ */
+void start_application_processors(void) {
+    if (mcore_info.ap_count == 0) {
+        return; /* No APs detected */
+    }
+    
+    /* Initialize AP control structure for BSP-AP communication */
+    bsp_initialize_ap_control(mcore_info.ap_count);
+    
+    /* Send INIT-SIPI-SIPI to each AP */
+    for (int i = 0; i < mcore_info.ap_count; i++) {
+        send_init_sipi_sipi(mcore_info.ap_apic_ids[i]);
+        
+        /* Small delay between starting different APs */
+        delay_ms(1);
+    }
+    
+    /* Wait for all APs to signal ready (with 5 second timeout) */
+    bool all_aps_ready = bsp_wait_for_aps_ready(5000);
+    
+    if (all_aps_ready) {
+        /* Mark all APs as started */
+        for (int i = 0; i < mcore_info.ap_count; i++) {
+            mcore_info.ap_started[i] = true;
+        }
+    } else {
+        /* Some APs failed to start - continue with BSP only */
+        mcore_info.ap_count = 0;
+    }
+}
+
+/*
+ * AP Entry Point (called by APs after SIPI)
+ * Note: This would be placed at 0x9000 for real APs to jump to
+ */
+void ap_entry_point(void) {
+    /* AP-specific initialization */
+    
+    /* Load the same GDT as BSP */
+    load_gdt(&gdt_ptr);
+    
+    /* Switch to protected mode */
+    enable_protected_mode();
+    
+    /* Set up segments */
+    set_segments(DATA32_SELECTOR);
+    
+    /* AP-specific setup for Zephyr */
+    /* In real Zephyr, APs would:
+     * 1. Set up their own stack
+     * 2. Initialize local APIC
+     * 3. Join the scheduler
+     * 4. Wait for work from BSP
+     */
+    
+    /* For simulation, just halt the AP */
     while(1) {
         __asm__ volatile("hlt");
     }

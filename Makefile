@@ -24,9 +24,12 @@ BOOTLOADER_BIN = $(BIN_DIR)/$(BOOTLOADER).bin
 BOOTLOADER_MAP = $(BUILD_DIR)/$(BOOTLOADER).map
 
 # Source files
-C_SOURCES = zephyr_boot.c
-ASM_SOURCES = boot_entry.s
+C_SOURCES = zephyr_boot.c ap_main.c
+ASM_SOURCES = boot_entry.s ap_entry.s
 OBJECTS = $(C_SOURCES:%.c=$(BUILD_DIR)/%.o) $(ASM_SOURCES:%.s=$(BUILD_DIR)/%.o)
+
+# Additional targets
+AP_ENTRY_BIN = $(BIN_DIR)/ap_entry.bin
 
 # Compiler flags
 CFLAGS = -m32 -ffreestanding -fno-stack-protector -fno-builtin \
@@ -43,7 +46,7 @@ LDFLAGS = -m elf_i386 -nostdlib -static --gc-sections -Map=$(BOOTLOADER_MAP)
 LINKER_SCRIPT = bootloader.ld
 
 # Default target
-all: directories $(BOOTLOADER_BIN)
+all: directories $(BOOTLOADER_BIN) $(AP_ENTRY_BIN)
 
 # Create build directories
 directories:
@@ -60,6 +63,13 @@ $(BOOTLOADER_BIN): $(BOOTLOADER_ELF)
 	@echo "Bootloader size: $$(wc -c < $@) bytes"
 	@echo "Load address: 0x9000"
 	@echo "Target Zephyr entry: 0x80000000"
+
+# Create AP entry point binary (separate from main bootloader)
+$(AP_ENTRY_BIN): $(BUILD_DIR)/ap_entry.o $(BUILD_DIR)/ap_main.o
+	$(LD) $(LDFLAGS) -T ap_entry.ld $^ -o $(BUILD_DIR)/ap_entry.elf
+	$(OBJCOPY) -O binary $(BUILD_DIR)/ap_entry.elf $@
+	@echo "AP Entry size: $$(wc -c < $@) bytes"
+	@echo "AP Load address: 0x9000 (SIPI vector 0x09)"
 
 # Compile C sources
 $(BUILD_DIR)/%.o: %.c

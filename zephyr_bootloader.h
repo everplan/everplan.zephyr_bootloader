@@ -27,6 +27,11 @@
 #define ZEPHYR_MAX_KERNEL_SIZE  0x01000000   /* 16MB max kernel size */
 #define ZEPHYR_HEAP_START       0x81000000   /* Heap starts after kernel */
 
+/* Multi-core support constants */
+#define APIC_BASE_ADDR          0xFEE00000   /* APIC base address */
+#define MAX_APPLICATION_PROCESSORS 16        /* Maximum APs supported */
+#define AP_STARTUP_VECTOR       0x09         /* AP startup vector (0x9000) */
+
 /* Reserved memory regions */
 #define RESERVED_LOW_MEM_MIN    0x0000       /* BIOS/IVT area */
 #define RESERVED_LOW_MEM_MAX    0x7000       /* End of reserved low memory */
@@ -113,6 +118,38 @@ struct boot_info {
     uint32_t memory_map_size; /* Size of memory map */
     uint32_t kernel_addr;     /* Kernel load address */
     uint32_t kernel_size;     /* Kernel size */
+    uint32_t multicore_info_addr; /* Address of multicore info */
+    uint32_t reserved[9];     /* Reserved for future use */
+} __attribute__((packed));
+
+/* Multi-core processor information */
+struct multicore_processor_info {
+    uint8_t bsp_apic_id;           /* Bootstrap Processor APIC ID */
+    uint8_t total_processors;      /* Total number of processors */
+    uint8_t ap_count;              /* Number of Application Processors */
+    uint8_t ap_entry_vector;       /* AP startup vector */
+    uint8_t ap_apic_ids[MAX_APPLICATION_PROCESSORS]; /* AP APIC IDs */
+    bool ap_started[MAX_APPLICATION_PROCESSORS];     /* AP startup status */
+    uint32_t ap_stacks[MAX_APPLICATION_PROCESSORS];  /* AP stack addresses */
+    uint32_t reserved[4];          /* Reserved for future use */
+} __attribute__((packed));
+
+/* IPI (Inter-Processor Interrupt) delivery modes */
+enum ipi_delivery_mode {
+    IPI_FIXED = 0,
+    IPI_LOWEST_PRIORITY = 1,
+    IPI_SMI = 2,
+    IPI_NMI = 4,
+    IPI_INIT = 5,          /* INIT IPI for AP reset */
+    IPI_STARTUP = 6        /* SIPI for AP startup */
+};
+
+/* APIC register offsets */
+#define APIC_ID_REG             0x020   /* APIC ID Register */
+#define APIC_VERSION_REG        0x030   /* APIC Version Register */
+#define APIC_ICR_LOW_REG        0x300   /* Interrupt Command Register Low */
+#define APIC_ICR_HIGH_REG       0x310   /* Interrupt Command Register High */
+#define APIC_SPURIOUS_REG       0x0F0   /* Spurious Interrupt Vector Register */
     uint32_t initrd_addr;     /* Initial ramdisk address */
     uint32_t initrd_size;     /* Initial ramdisk size */
     uint32_t cmdline_addr;    /* Command line address */
